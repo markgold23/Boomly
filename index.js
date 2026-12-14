@@ -295,11 +295,27 @@ app.post('/messages/send', auth, (req,res)=>{
     votes: (req.body.poll.votes && typeof req.body.poll.votes==='object') ? req.body.poll.votes : {},
     createdBy: me
   } : null;
-  if(!text && !attachment && !poll) return res.status(400).json({error:'empty'});
-  const msg = { id: uid('m'), chatId:chat.id, from:'user', authorLogin:me, authorName:req.user.display_name||me, authorAvatar:req.user.profile_image_url||'', text:text.slice(0,4000), ts:now(), attachment, replyTo:req.body.replyTo||null, reactions:{like:[],dislike:[]}, views:[cleanLogin(me)], poll: poll };
+  const giveaway = req.body.giveaway && typeof req.body.giveaway==='object' ? {
+    title: String(req.body.giveaway.title||'').slice(0,120),
+    prize: String(req.body.giveaway.prize||'').slice(0,120),
+    cover: String(req.body.giveaway.cover||'').slice(0,300000),
+    showParticipants: req.body.giveaway.showParticipants !== false,
+    showWinner: req.body.giveaway.showWinner !== false,
+    winnersCount: Math.max(1, Math.min(3, Number(req.body.giveaway.winnersCount||1)||1)),
+    endsAt: String(req.body.giveaway.endsAt||'').slice(0,40),
+    buttonText: String(req.body.giveaway.buttonText||'Участвовать').slice(0,40),
+    buttonColor: String(req.body.giveaway.buttonColor||'#4a8dff').slice(0,20),
+    participants: [],
+    winners: [],
+    closed: false,
+    createdBy: me
+  } : null;
+  if(!text && !attachment && !poll && !giveaway) return res.status(400).json({error:'empty'});
+  const msg = { id: uid('m'), chatId:chat.id, from:'user', authorLogin:me, authorName:req.user.display_name||me, authorAvatar:req.user.profile_image_url||'', text:text.slice(0,4000), ts:now(), attachment, replyTo:req.body.replyTo||null, reactions:{like:[],dislike:[]}, views:[cleanLogin(me)], poll: poll, giveaway: giveaway };
 
   if (poll && Array.isArray(poll.options) && poll.options.length < 2) return res.status(400).json({error:'poll_options'});
   if (poll && !poll.title) return res.status(400).json({error:'poll_title'});
+  if (giveaway && (!giveaway.title || !giveaway.prize || !giveaway.cover || !giveaway.endsAt)) return res.status(400).json({error:'giveaway_invalid'});
   db.messages[chat.id]=db.messages[chat.id]||[];
   db.messages[chat.id].push(msg);
   if(db.messages[chat.id].length>500) db.messages[chat.id]=db.messages[chat.id].slice(-500);
@@ -347,6 +363,89 @@ app.post('/messages/view', auth, (req,res)=>{
     broadcast({ type:'message_views', chatId: chat.id, items: changed });
   }
   res.json({ ok:true, changed });
+});
+
+app.post('/messages/giveaway/join', auth, (req,res)=>{
+  const me=req.user.login; const chat=db.chats[req.body.chatId];
+  if(!chat || !canSeeChat(chat, me)) return res.status(404).json({error:'not_found'});
+  const list = db.messages[chat.id] || [];
+  const msg = list.find(function(m){ return m && m.id === req.body.messageId; });
+  if(!msg || !msg.giveaway) return res.status(404).json({error:'not_found'});
+  msg.giveaway.participants = Array.isArray(msg.giveaway.participants) ? msg.giveaway.participants.map(cleanLogin).filter(Boolean) : [];
+  msg.giveaway.winners = Array.isArray(msg.giveaway.winners) ? msg.giveaway.winners.map(cleanLogin).filter(Boolean) : [];
+  const nowTs = Date.now();
+  const endTs = Date.parse(msg.giveaway.endsAt || '') || 0;
+  if(!msg.giveaway.closed && endTs && nowTs >= endTs){
+    msg.giveaway.closed = true;
+    const pool = msg.giveaway.participants.slice();
+    const winners=[]; const need = Math.max(1, Math.min(3, Number(msg.giveaway.winnersCount||1)||1));
+    while(pool.length && winners.length < need){
+      const i = Math.floor(Math.random()*pool.length);
+      winners.push(pool.splice(i,1)[0]);
+    }
+    msg.giveaway.winners = winners;
+  }
+  if(msg.giveaway.closed) {
+    saveDb();
+    broadcast({ type:'giveaway_update', chatId: chat.id, messageId: msg.id, giveaway: msg.giveaway });
+    return res.json({ ok:true, giveaway: msg.giveaway, closed:true });
+  }
+  const login = cleanLogin(me);
+  if(login && !msg.giveaway.participants.includes(login)) msg.giveaway.participants.push(login);
+  saveDb();
+  broadcast({ type:'giveaway_update', chatId: chat.id, messageId: msg.id, giveaway: msg.giveaway });
+  res.json({ ok:true, giveaway: msg.giveaway });
+});
+
+
+app.post('/messages/giveaway/resolve', auth, (req,res)=>{
+  const me=req.user.login; const chat=db.chats[req.body.chatId];
+  if(!chat || !canSeeChat(chat, me)) return res.status(404).json({error:'not_found'});
+  const list = db.messages[chat.id] || [];
+  const msg = list.find(function(m){ return m && m.id === req.body.messageId; });
+  if(!msg || !msg.giveaway) return res.status(404).json({error:'not_found'});
+  msg.giveaway.participants = Array.isArray(msg.giveaway.participants) ? msg.giveaway.participants.map(cleanLogin).filter(Boolean) : [];
+  msg.giveaway.winners = Array.isArray(msg.giveaway.winners) ? msg.giveaway.winners.map(cleanLogin).filter(Boolean) : [];
+  const nowTs = Date.now();
+  const endTs = Date.parse(msg.giveaway.endsAt || '') || 0;
+  if(!msg.giveaway.closed && endTs && nowTs >= endTs){
+    const pool = msg.giveaway.participants.slice();
+    const winners=[]; const need = Math.max(1, Math.min(3, Number(msg.giveaway.winnersCount||1)||1));
+    while(pool.length && winners.length < need){
+      const i = Math.floor(Math.random()*pool.length);
+      winners.push(pool.splice(i,1)[0]);
+    }
+    msg.giveaway.winners = winners;
+    msg.giveaway.closed = true;
+    saveDb();
+    broadcast({ type:'giveaway_update', chatId: chat.id, messageId: msg.id, giveaway: msg.giveaway });
+  }
+  res.json({ ok:true, giveaway: msg.giveaway });
+});
+app.post('/messages/giveaway/close', auth, (req,res)=>{
+  const me=req.user.login; const chat=db.chats[req.body.chatId];
+  if(!chat || !canSeeChat(chat, me)) return res.status(404).json({error:'not_found'});
+  const list = db.messages[chat.id] || [];
+  const msg = list.find(function(m){ return m && m.id === req.body.messageId; });
+  if(!msg || !msg.giveaway) return res.status(404).json({error:'not_found'});
+  // allow owner/admin or creator to close early
+  const login = cleanLogin(me);
+  const staff = isAdmin(login) || chat.owner===login || (Array.isArray(chat.admins)&&chat.admins.includes(login)) || msg.authorLogin===login;
+  if(!staff) return res.status(403).json({error:'forbidden'});
+  msg.giveaway.participants = Array.isArray(msg.giveaway.participants) ? msg.giveaway.participants.map(cleanLogin).filter(Boolean) : [];
+  if(!msg.giveaway.closed){
+    const pool = msg.giveaway.participants.slice();
+    const winners=[]; const need = Math.max(1, Math.min(3, Number(msg.giveaway.winnersCount||1)||1));
+    while(pool.length && winners.length < need){
+      const i = Math.floor(Math.random()*pool.length);
+      winners.push(pool.splice(i,1)[0]);
+    }
+    msg.giveaway.winners = winners;
+    msg.giveaway.closed = true;
+  }
+  saveDb();
+  broadcast({ type:'giveaway_update', chatId: chat.id, messageId: msg.id, giveaway: msg.giveaway });
+  res.json({ ok:true, giveaway: msg.giveaway });
 });
 app.post('/messages/poll/vote', auth, (req,res)=>{
   const me=req.user.login; const chat=db.chats[req.body.chatId];
