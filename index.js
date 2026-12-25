@@ -11,7 +11,7 @@ const TWITCH_CLIENT_ID = process.env.TWITCH_CLIENT_ID || 'ivg2820tzs0uhh1gqwqwhd
 
 const app = express();
 app.use(cors());
-app.use(express.json({ limit: '2mb' }));
+app.use(express.json({ limit: '8mb' }));
 
 function loadDb() {
   try { return JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')); } catch { return { users: {}, chats: {}, messages: {}, support: { threads: {} } }; }
@@ -168,7 +168,46 @@ app.get('/bootstrap', auth, (req,res)=>{
       }
     }
   });
-  res.json({ user:req.user, chats:Object.values(all), messages });
+  res.json({ user:req.user, chats:Object.values(all), messages, profilePhotos: Array.isArray((db.users[login]||{}).profilePhotos) ? db.users[login].profilePhotos : [] });
+});
+
+// Profile photo publishing: visible to everyone who opens the user's profile
+function validProfilePhoto(p){
+  if(!p || typeof p !== 'object' || typeof p.url !== 'string') return false;
+  return /^data:image\/(jpeg|jpg|png|webp|gif);base64,/.test(p.url) && p.url.length <= 600000;
+}
+app.get('/profile/photos', auth, (req,res)=>{
+  const login = cleanLogin(req.query.login || req.user.login);
+  const list = Array.isArray((db.users[login]||{}).profilePhotos) ? db.users[login].profilePhotos : [];
+  res.json({ login, photos: list });
+});
+app.post('/profile/photos', auth, (req,res)=>{
+  const me = req.user.login;
+  const incoming = Array.isArray(req.body.photos) ? req.body.photos : (req.body.photo ? [req.body.photo] : []);
+  const list = Array.isArray((db.users[me]||{}).profilePhotos) ? db.users[me].profilePhotos : [];
+  const seen = new Set(list.map(p=>p && p.id));
+  for(const p of incoming){
+    if(!validProfilePhoto(p)) continue;
+    const id = String(p.id||uid('p')).slice(0,48);
+    if(seen.has(id)) continue;
+    seen.add(id);
+    list.unshift({ id, url:p.url, ts:Number(p.ts)||now() });
+    if(list.length > 12) list.length = 12;
+  }
+  db.users[me] = Object.assign({}, db.users[me], { profilePhotos: list });
+  saveDb();
+  broadcast({ type:'profile_photos', login:me, photos:list });
+  res.json({ login:me, photos:list });
+});
+app.delete('/profile/photos/:id', auth, (req,res)=>{
+  const me = req.user.login;
+  const id = String(req.params.id||'');
+  const list = Array.isArray((db.users[me]||{}).profilePhotos) ? db.users[me].profilePhotos : [];
+  const next = list.filter(p=>p && p.id !== id);
+  db.users[me] = Object.assign({}, db.users[me], { profilePhotos: next });
+  saveDb();
+  broadcast({ type:'profile_photos', login:me, photos:next });
+  res.json({ login:me, photos:next });
 });
 
 app.get('/users/search', auth, async (req,res)=>{
