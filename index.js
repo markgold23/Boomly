@@ -19,6 +19,9 @@ function loadDb() {
 let db = loadDb();
 db.support = db.support && typeof db.support === 'object' ? db.support : { threads: {} };
 db.support.threads = db.support.threads && typeof db.support.threads === 'object' ? db.support.threads : {};
+db.gameSubmissions = Array.isArray(db.gameSubmissions) ? db.gameSubmissions : [];
+db.gameReviews = db.gameReviews && typeof db.gameReviews === 'object' ? db.gameReviews : {}; // { [gameId]: [review,...] }
+db.gameNotices = db.gameNotices && typeof db.gameNotices === 'object' ? db.gameNotices : {}; // { [login]: [notice,...] }
 // migrate old groups that were default restricted (should be writable by members)
 Object.values(db.chats || {}).forEach(function(c){
   if (c && c.type === 'group' && c.restricted === true && !c.restrictedByOwner) {
@@ -115,8 +118,8 @@ function markOnline(login, delta){
 }
 function isOnline(login){ return (onlineUsers.get(cleanLogin(login))||0) > 0; }
 
-app.get('/health', (req,res)=> res.json({ok:true, service:'twchat-api', version:'1.9.11-server'}));
-app.get('/version', (req,res)=> res.json({ok:true, service:'twchat-api', version:'1.9.11-server'}));
+app.get('/health', (req,res)=> res.json({ok:true, service:'twchat-api', version:'1.9.33-server'}));
+app.get('/version', (req,res)=> res.json({ok:true, service:'twchat-api', version:'1.9.33-server'}));
 
 app.post('/presence/ping', async (req,res)=>{
   const user = await requireAuth(req,res); if(!user) return;
@@ -173,8 +176,234 @@ app.get('/bootstrap', auth, (req,res)=>{
     chats:Object.values(all),
     messages,
     profilePhotos: Array.isArray((db.users[login]||{}).profilePhotos) ? db.users[login].profilePhotos : [],
-    profilePosts: Array.isArray((db.users[login]||{}).profilePosts) ? db.users[login].profilePosts : []
+    profilePosts: Array.isArray((db.users[login]||{}).profilePosts) ? db.users[login].profilePosts : [],
+    games: {
+      approved: approvedUserGames(),
+      notices: (Array.isArray(db.gameNotices[cleanLogin(login)]) ? db.gameNotices[cleanLogin(login)] : []).slice(-100),
+      submissions: isGameStaffLogin(login) ? (db.gameSubmissions||[]).slice().sort((a,b)=>(b.ts||0)-(a.ts||0)).slice(0,200).map(s=>publicGameSubmission(s, login)) : undefined
+    }
   });
+});
+
+// ===== Games: submissions / moderation / reviews / notices =====
+function isGameStaffLogin(login){
+  const l = cleanLogin(login);
+  if (!l) return false;
+  if (isStaffLogin(l)) return true;
+  return l === 'gerka43';
+}
+function safeText(v, max){ return String(v == null ? '' : v).trim().slice(0, max); }
+function validGameAge(v){ return ['0+','6+','12+','16+','18+'].includes(String(v||'')); }
+function cleanGameSubmission(raw, me, user){
+  const name = safeText(raw && raw.name, 50);
+  const desc = safeText(raw && raw.desc, 400); // ~100 words but store by chars safely
+  const code = String(raw && raw.code || '').slice(0, 200000);
+  const photo = (typeof (raw&&raw.photo) === 'string' && /^data:image\/(jpeg|jpg|png|webp|gif);base64,/.test(raw.photo) && raw.photo.length <= 900000) ? raw.photo : '';
+  const sound = !!(raw && raw.sound);
+  const sensitive = !!(raw && raw.sensitive);
+  const paid = !!(raw && raw.paid);
+  const age = sensitive ? '18+' : (validGameAge(raw && raw.age) ? String(raw.age) : '0+');
+  return {
+    id: uid('gsub'),
+    ts: now(),
+    name,
+    desc,
+    code,
+    photo,
+    sound,
+    sensitive,
+    paid,
+    age,
+    status: 'pending',
+    reason: '',
+    author: cleanLogin(me),
+    authorName: safeText((user && user.display_name) || me, 60),
+    authorAvatar: safeText((user && user.profile_image_url) || '', 500000)
+  };
+}
+function publicGameSubmission(s, viewerLogin){
+  const staff = isGameStaffLogin(viewerLogin);
+  const mine = cleanLogin(viewerLogin) && cleanLogin(viewerLogin) === cleanLogin(s.author);
+  const base = {
+    id: s.id, ts: s.ts, name: s.name, desc: s.desc, photo: s.photo || '',
+    sound: !!s.sound, sensitive: !!s.sensitive, paid: !!s.paid, age: s.age || '0+',
+    status: s.status || 'pending', reason: s.reason || '',
+    author: s.author, authorName: s.authorName || s.author, authorAvatar: s.authorAvatar || ''
+  };
+  if (staff || mine) base.code = s.code || '';
+  return base;
+}
+function pushGameNotice(login, text){
+  const l = cleanLogin(login); if(!l) return;
+  db.gameNotices[l] = Array.isArray(db.gameNotices[l]) ? db.gameNotices[l] : [];
+  const notice = { id: uid('gn'), ts: now(), text: safeText(text, 300), read:false };
+  db.gameNotices[l].push(notice);
+  if (db.gameNotices[l].length > 100) db.gameNotices[l] = db.gameNotices[l].slice(-100);
+  try {
+    for (const [ws, meta] of (typeof sockets !== 'undefined' ? sockets.entries() : [])) {
+      if (ws.readyState !== 1) continue;
+      if (cleanLogin(meta.login || '') === l) wsSend(ws, { type:'game_notice', notice });
+    }
+  } catch(e){}
+}
+function approvedUserGames(){
+  return (db.gameSubmissions||[]).filter(s=>s && s.status==='approved').map(s=>({
+    id: 'user_' + s.id,
+    submissionId: s.id,
+    name: s.name,
+    thumb: s.photo || 'games/block_blast.png',
+    description: s.desc || '',
+    age: s.age || '0+',
+    paid: !!s.paid,
+    ads: !!s.paid,
+    hasSoundtrack: !!s.sound,
+    authorName: s.authorName || s.author || 'user',
+    authorAvatar: s.authorAvatar || 'twitch.svg',
+    authorLogin: s.author || '',
+    code: s.code || '',
+    userGame: true
+  }));
+}
+function validReviewText(text){
+  const t = safeText(text, 1200);
+  const words = t ? t.split(/\s+/).filter(Boolean).length : 0;
+  return { text: t, words };
+}
+function isBadReviewTextServer(text){
+  const t = String(text||'').toLowerCase();
+  const bad=['сука','бляд','хуй','пизд','еба','ёб','нахуй','мудак','гандон','пидор','идиот','тупой','урод','мраз','убью','сдохни','тварь','nigger','fuck','bitch','shit'];
+  return bad.some(w=>t.includes(w));
+}
+
+app.get('/games/state', auth, (req,res)=>{
+  const me = cleanLogin(req.user.login);
+  const out = {
+    ok:true,
+    approved: approvedUserGames(),
+    notices: (Array.isArray(db.gameNotices[me]) ? db.gameNotices[me] : []).slice(-100),
+  };
+  if (isGameStaffLogin(me)) {
+    out.submissions = (db.gameSubmissions||[]).slice().sort((a,b)=>(b.ts||0)-(a.ts||0)).slice(0,200).map(s=>publicGameSubmission(s, me));
+  } else {
+    out.mySubmissions = (db.gameSubmissions||[]).filter(s=>cleanLogin(s.author)===me).map(s=>publicGameSubmission(s, me));
+  }
+  res.json(out);
+});
+
+app.post('/games/submit', auth, (req,res)=>{
+  const me = cleanLogin(req.user.login);
+  const sub = cleanGameSubmission(req.body||{}, me, req.user);
+  if (!sub.name) return res.status(400).json({error:'name required'});
+  if (sub.name.split(/\s+/).filter(Boolean).length > 50) return res.status(400).json({error:'name too long'});
+  if (sub.desc.split(/\s+/).filter(Boolean).length > 100) return res.status(400).json({error:'desc too long'});
+  if (!sub.code) return res.status(400).json({error:'code required'});
+  // basic dangerous check (flag but allow submit for moderation)
+  const dangerous = /<script\s+src=|fetch\(|XMLHttpRequest|WebSocket|while\s*\(true\)|document\.cookie|localStorage\.clear|indexedDB|navigator\.sendBeacon/i.test(sub.code);
+  sub.dangerous = !!dangerous;
+  db.gameSubmissions.unshift(sub);
+  if (db.gameSubmissions.length > 500) db.gameSubmissions = db.gameSubmissions.slice(0,500);
+  saveDb();
+  res.json({ ok:true, submission: publicGameSubmission(sub, me), dangerous: !!dangerous });
+});
+
+app.get('/games/submissions', auth, (req,res)=>{
+  const me = cleanLogin(req.user.login);
+  if (!isGameStaffLogin(me)) return res.status(403).json({error:'forbidden'});
+  const list = (db.gameSubmissions||[]).slice().sort((a,b)=>(b.ts||0)-(a.ts||0)).slice(0,300).map(s=>publicGameSubmission(s, me));
+  res.json({ ok:true, submissions: list });
+});
+
+app.post('/games/submissions/:id/approve', auth, (req,res)=>{
+  const me = cleanLogin(req.user.login);
+  if (!isGameStaffLogin(me)) return res.status(403).json({error:'forbidden'});
+  const id = String(req.params.id||'');
+  const sub = (db.gameSubmissions||[]).find(s=>s.id===id);
+  if (!sub) return res.status(404).json({error:'not found'});
+  sub.status = 'approved';
+  sub.reason = '';
+  sub.updatedAt = now();
+  pushGameNotice(sub.author, 'Ваша игра одобрена! (' + (sub.name||'Игра') + ')');
+  saveDb();
+  try { broadcast({ type:'games_updated' }); } catch(e){}
+  res.json({ ok:true, submission: publicGameSubmission(sub, me), game: approvedUserGames().find(g=>g.submissionId===id) || null });
+});
+
+app.post('/games/submissions/:id/reject', auth, (req,res)=>{
+  const me = cleanLogin(req.user.login);
+  if (!isGameStaffLogin(me)) return res.status(403).json({error:'forbidden'});
+  const id = String(req.params.id||'');
+  const sub = (db.gameSubmissions||[]).find(s=>s.id===id);
+  if (!sub) return res.status(404).json({error:'not found'});
+  sub.status = 'rejected';
+  sub.reason = safeText(req.body && req.body.reason, 300) || 'Нарушение правил';
+  sub.updatedAt = now();
+  pushGameNotice(sub.author, 'Ваша игра не одобрена. Причина: ' + sub.reason);
+  saveDb();
+  res.json({ ok:true, submission: publicGameSubmission(sub, me) });
+});
+
+app.post('/games/submissions/:id/edit', auth, (req,res)=>{
+  const me = cleanLogin(req.user.login);
+  if (!isGameStaffLogin(me)) return res.status(403).json({error:'forbidden'});
+  const id = String(req.params.id||'');
+  const sub = (db.gameSubmissions||[]).find(s=>s.id===id);
+  if (!sub) return res.status(404).json({error:'not found'});
+  if (typeof req.body?.name === 'string') sub.name = safeText(req.body.name, 50) || sub.name;
+  if (typeof req.body?.desc === 'string') sub.desc = safeText(req.body.desc, 400);
+  if (typeof req.body?.age === 'string' && validGameAge(req.body.age)) sub.age = req.body.age;
+  if (typeof req.body?.paid === 'boolean') sub.paid = req.body.paid;
+  if (typeof req.body?.ads === 'boolean') sub.ads = req.body.ads;
+  if (typeof req.body?.sound === 'boolean') sub.sound = req.body.sound;
+  sub.updatedAt = now();
+  saveDb();
+  res.json({ ok:true, submission: publicGameSubmission(sub, me) });
+});
+
+app.get('/games/reviews', auth, (req,res)=>{
+  const gameId = safeText(req.query.gameId, 120);
+  if (!gameId) return res.status(400).json({error:'gameId required'});
+  const list = Array.isArray(db.gameReviews[gameId]) ? db.gameReviews[gameId] : [];
+  res.json({ ok:true, gameId, reviews: list.slice(-200) });
+});
+
+app.post('/games/reviews', auth, (req,res)=>{
+  const me = cleanLogin(req.user.login);
+  const gameId = safeText(req.body && req.body.gameId, 120);
+  const stars = Math.max(1, Math.min(5, Math.round(Number(req.body && req.body.stars || 0))));
+  const vr = validReviewText(req.body && req.body.text);
+  if (!gameId) return res.status(400).json({error:'gameId required'});
+  if (!stars) return res.status(400).json({error:'stars required'});
+  if (!vr.text) return res.status(400).json({error:'text required'});
+  if (vr.words > 200) return res.status(400).json({error:'too many words'});
+  if (isBadReviewTextServer(vr.text)) {
+    pushGameNotice(me, 'Ваш отзыв удалён за нарушение!');
+    saveDb();
+    return res.status(400).json({error:'moderation', message:'Ваш отзыв удалён за нарушение!'});
+  }
+  db.gameReviews[gameId] = Array.isArray(db.gameReviews[gameId]) ? db.gameReviews[gameId] : [];
+  const review = {
+    id: uid('gr'),
+    ts: now(),
+    stars,
+    text: vr.text,
+    name: safeText(req.user.display_name || me, 60),
+    login: me,
+    avatar: safeText(req.user.profile_image_url || '', 500000)
+  };
+  db.gameReviews[gameId].push(review);
+  if (db.gameReviews[gameId].length > 500) db.gameReviews[gameId] = db.gameReviews[gameId].slice(-500);
+  saveDb();
+  try { broadcast({ type:'game_reviews_updated', gameId }); } catch(e){}
+  res.json({ ok:true, review });
+});
+
+app.post('/games/notices/read', auth, (req,res)=>{
+  const me = cleanLogin(req.user.login);
+  const arr = Array.isArray(db.gameNotices[me]) ? db.gameNotices[me] : [];
+  arr.forEach(n=>{ n.read = true; });
+  db.gameNotices[me] = arr;
+  saveDb();
+  res.json({ ok:true });
 });
 
 // Profile photo publishing: visible to everyone who opens the user's profile
