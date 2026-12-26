@@ -22,6 +22,8 @@ db.support.threads = db.support.threads && typeof db.support.threads === 'object
 db.gameSubmissions = Array.isArray(db.gameSubmissions) ? db.gameSubmissions : [];
 db.gameReviews = db.gameReviews && typeof db.gameReviews === 'object' ? db.gameReviews : {}; // { [gameId]: [review,...] }
 db.gameNotices = db.gameNotices && typeof db.gameNotices === 'object' ? db.gameNotices : {}; // { [login]: [notice,...] }
+db.gameAutoModeration = db.gameAutoModeration && typeof db.gameAutoModeration === 'object' ? db.gameAutoModeration : { enabled: false };
+if (typeof db.gameAutoModeration.enabled !== 'boolean') db.gameAutoModeration.enabled = false;
 // migrate old groups that were default restricted (should be writable by members)
 Object.values(db.chats || {}).forEach(function(c){
   if (c && c.type === 'group' && c.restricted === true && !c.restrictedByOwner) {
@@ -246,6 +248,108 @@ function pushGameNotice(login, text){
     }
   } catch(e){}
 }
+function autoModerateGameSubmission(sub){
+  const name = String((sub && sub.name) || '').toLowerCase();
+  const desc = String((sub && sub.desc) || '').toLowerCase();
+  const code = String((sub && sub.code) || '');
+  const codeLow = code.toLowerCase();
+  const text = (name + '\n' + desc + '\n' + codeLow).slice(0, 200000);
+
+  const has = (arr) => arr.some(w => text.includes(w));
+  const codeHas = (arr) => arr.some(w => codeLow.includes(w));
+
+  const reasons = [];
+  let age = sub && sub.sensitive ? '18+' : '3+';
+  let block = false;
+
+  // Hard blocks: malware/obfuscation/network abuse
+  const hardBlock = [
+    'document.cookie', 'localstorage.clear', 'indexeddb.delete', 'navigator.sendbeacon',
+    'xmlhttprequest', 'new websocket', 'fetch(', 'while(true)', 'crypto.subtle',
+    '<iframe', 'top.location', 'window.location=', 'location.href=', 'eval(', 'atob(', 'fromcharcode('
+  ];
+  const hardHits = hardBlock.filter(p => codeLow.includes(p));
+  if (hardHits.length) {
+    // fetch/xhr/websocket/iframe/redirect/eval can be risky for user-submitted games
+    block = true;
+    reasons.push('опасный или небезопасный код (' + hardHits.slice(0,3).join(', ') + ')');
+  }
+
+  // Adult / explicit
+  const adult = ['порно','porn','sex','секс','эротик','nude','nudity','голая','голые','хентай','hentai','onlyfans','интим','18+'];
+  if (has(adult) || !!(sub && sub.sensitive)) {
+    age = '18+';
+    reasons.push('контент 18+');
+  }
+
+  // Gambling / scams
+  const gambling = ['казино','casino','ставк','betting','roulette','рулетк','слот','jackpot','джекпот'];
+  if (has(gambling)) {
+    age = (age === '18+') ? '18+' : '18+';
+    block = true;
+    reasons.push('азартные игры/ставки');
+  }
+
+  // Violence / horror / weapons
+  const severeViolence = ['убийств','kill','gore','кровь','blood','расчлен','суицид','suicide','terror','террор','bomb','бомб'];
+  const violence = ['война','war','weapon','оруж','стрелял','shoot','fight','драк','зомби','zombie','horror','ужас'];
+  if (has(severeViolence)) {
+    age = '18+';
+    reasons.push('жестокий/опасный контент');
+  } else if (has(violence)) {
+    if (age === '3+') age = '12+';
+    if (age === '6+') age = '12+';
+    reasons.push('умеренное насилие/страшные темы');
+  }
+
+  // Hate / insults
+  const hate = ['nazi','наци','расизм','rasist','негр оскорб','hate speech','экстремизм'];
+  if (has(hate)) { block = true; reasons.push('оскорбительный/запрещённый контент'); }
+
+  // Drugs/alcohol
+  const drugs = ['наркот','drug','кокаин','героин','alcohol','алкогол','vodka','пиво'];
+  if (has(drugs)) { if (age === '3+' || age === '6+') age = '16+'; reasons.push('упоминания запрещённых веществ/алкоголя'); }
+
+  // Very short/empty low effort
+  if (!String(sub.name||'').trim() || !String(sub.code||'').trim()) {
+    block = true; reasons.push('неполная заявка');
+  }
+
+  // Code too huge / suspicious
+  if (code.length > 300000) { block = true; reasons.push('слишком большой код'); }
+
+  // If author marked sensitive, keep 18+.
+  if (sub && sub.sensitive) age = '18+';
+
+  // Age floor
+  const allowedAges = ['3+','6+','12+','16+','18+'];
+  if (!allowedAges.includes(age)) age = '3+';
+
+  // Decision
+  if (block) {
+    return { status: 'rejected', reason: 'Автопроверка: ' + Array.from(new Set(reasons)).join('; ').slice(0,280), age };
+  }
+  // Allow clean/safe enough games
+  const okReason = reasons.length ? ('Автопроверка: допущено (' + Array.from(new Set(reasons)).join('; ') + ')') : 'Автопроверка: нарушений не найдено';
+  return { status: 'approved', reason: okReason.slice(0,280), age };
+}
+
+function applyAutoModerationForSubmission(sub){
+  if (!db.gameAutoModeration || !db.gameAutoModeration.enabled) return null;
+  const result = autoModerateGameSubmission(sub);
+  sub.status = result.status;
+  sub.reason = result.reason;
+  sub.age = result.age || sub.age || '3+';
+  sub.autoModerated = true;
+  sub.updatedAt = now();
+  if (sub.status === 'approved') {
+    pushGameNotice(sub.author, 'Ваша игра опубликована автоматически (' + (sub.name||'Игра') + '). Возраст: ' + (sub.age||'3+'));
+  } else if (sub.status === 'rejected') {
+    pushGameNotice(sub.author, 'Ваша игра отклонена автопроверкой. Причина: ' + (sub.reason || 'Нарушение правил'));
+  }
+  return result;
+}
+
 function approvedUserGames(){
   return (db.gameSubmissions||[]).filter(s=>s && s.status==='approved').map(s=>({
     id: 'user_' + s.id,
@@ -284,6 +388,7 @@ app.get('/games/state', auth, (req,res)=>{
   };
   if (isGameStaffLogin(me)) {
     out.submissions = (db.gameSubmissions||[]).slice().sort((a,b)=>(b.ts||0)-(a.ts||0)).slice(0,200).map(s=>publicGameSubmission(s, me));
+    out.autoModeration = !!(db.gameAutoModeration && db.gameAutoModeration.enabled);
   } else {
     out.mySubmissions = (db.gameSubmissions||[]).filter(s=>cleanLogin(s.author)===me).map(s=>publicGameSubmission(s, me));
   }
@@ -302,15 +407,35 @@ app.post('/games/submit', auth, (req,res)=>{
   sub.dangerous = !!dangerous;
   db.gameSubmissions.unshift(sub);
   if (db.gameSubmissions.length > 500) db.gameSubmissions = db.gameSubmissions.slice(0,500);
+
+  const auto = applyAutoModerationForSubmission(sub);
   saveDb();
-  res.json({ ok:true, submission: publicGameSubmission(sub, me), dangerous: !!dangerous });
+  if (auto) {
+    try { broadcast({ type:'games_updated' }); } catch(e){}
+  }
+  res.json({ ok:true, submission: publicGameSubmission(sub, me), dangerous: !!dangerous, autoModerated: !!auto, autoResult: auto });
 });
 
 app.get('/games/submissions', auth, (req,res)=>{
   const me = cleanLogin(req.user.login);
   if (!isGameStaffLogin(me)) return res.status(403).json({error:'forbidden'});
   const list = (db.gameSubmissions||[]).slice().sort((a,b)=>(b.ts||0)-(a.ts||0)).slice(0,300).map(s=>publicGameSubmission(s, me));
-  res.json({ ok:true, submissions: list });
+  res.json({ ok:true, submissions: list, autoModeration: !!(db.gameAutoModeration && db.gameAutoModeration.enabled) });
+});
+
+app.get('/games/auto-moderation', auth, (req,res)=>{
+  const me = cleanLogin(req.user.login);
+  if (!isGameStaffLogin(me)) return res.status(403).json({error:'forbidden'});
+  res.json({ ok:true, enabled: !!(db.gameAutoModeration && db.gameAutoModeration.enabled) });
+});
+
+app.post('/games/auto-moderation', auth, (req,res)=>{
+  const me = cleanLogin(req.user.login);
+  if (!isGameStaffLogin(me)) return res.status(403).json({error:'forbidden'});
+  db.gameAutoModeration = db.gameAutoModeration && typeof db.gameAutoModeration === 'object' ? db.gameAutoModeration : { enabled:false };
+  db.gameAutoModeration.enabled = !!(req.body && req.body.enabled);
+  saveDb();
+  res.json({ ok:true, enabled: !!db.gameAutoModeration.enabled });
 });
 
 app.post('/games/submissions/:id/approve', auth, (req,res)=>{
