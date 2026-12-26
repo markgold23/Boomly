@@ -168,7 +168,13 @@ app.get('/bootstrap', auth, (req,res)=>{
       }
     }
   });
-  res.json({ user:req.user, chats:Object.values(all), messages, profilePhotos: Array.isArray((db.users[login]||{}).profilePhotos) ? db.users[login].profilePhotos : [] });
+  res.json({
+    user:req.user,
+    chats:Object.values(all),
+    messages,
+    profilePhotos: Array.isArray((db.users[login]||{}).profilePhotos) ? db.users[login].profilePhotos : [],
+    profilePosts: Array.isArray((db.users[login]||{}).profilePosts) ? db.users[login].profilePosts : []
+  });
 });
 
 // Profile photo publishing: visible to everyone who opens the user's profile
@@ -208,6 +214,178 @@ app.delete('/profile/photos/:id', auth, (req,res)=>{
   saveDb();
   broadcast({ type:'profile_photos', login:me, photos:next });
   res.json({ login:me, photos:next });
+});
+
+// Profile posts: title + photo + hashtags + visibility + likes/dislikes + comments
+const POST_TAG_RE = /^#[a-zA-Zа-яА-ЯёЁ0-9_]{1,40}$/;
+function validImageData(v){ return typeof v === 'string' && /^data:image\/(jpeg|jpg|png|webp|gif);base64,/.test(v) && v.length <= 900000; }
+function normalizePostComment(c, me){
+  if(!c || typeof c !== 'object') return null;
+  const text = String(c.text||'').trim().slice(0,1000);
+  const photo = validImageData(c.photo) ? c.photo : '';
+  if(!text && !photo) return null;
+  const reply = c.replyTo && typeof c.replyTo === 'object' ? {
+    id: String(c.replyTo.id||'').slice(0,80),
+    authorLogin: cleanLogin(c.replyTo.authorLogin||''),
+    authorName: String(c.replyTo.authorName||'').slice(0,60)
+  } : null;
+  return {
+    id: String(c.id||uid('c')).slice(0,80),
+    authorLogin: cleanLogin(c.authorLogin||me||''),
+    authorName: String(c.authorName||c.authorLogin||me||'user').slice(0,60),
+    authorAvatar: typeof c.authorAvatar === 'string' ? c.authorAvatar.slice(0,500000) : '',
+    text, photo, ts: Number(c.ts)||now(),
+    likes: Array.isArray(c.likes) ? c.likes.map(cleanLogin).filter(Boolean).slice(0,500) : [],
+    dislikes: Array.isArray(c.dislikes) ? c.dislikes.map(cleanLogin).filter(Boolean).slice(0,500) : [],
+    replyTo: reply && reply.id ? reply : null
+  };
+}
+function normalizeProfilePost(p, me){
+  if(!p || typeof p !== 'object') return null;
+  const title = String(p.title||'').trim().slice(0,120);
+  const photo = validImageData(p.photo) ? p.photo : '';
+  const hashtags = Array.isArray(p.hashtags) ? p.hashtags.filter(t=>typeof t==='string' && POST_TAG_RE.test(t)).slice(0,20) : [];
+  const visibility = (p.visibility==='me' || p.visibility==='friends') ? p.visibility : 'all';
+  const comments = Array.isArray(p.comments) ? p.comments.map(c=>normalizePostComment(c, me)).filter(Boolean).slice(-200) : [];
+  if(!title && !photo && !hashtags.length && !comments.length) return null;
+  return {
+    id: String(p.id||uid('post')).slice(0,80),
+    title, photo, hashtags, visibility,
+    ts: Number(p.ts)||now(),
+    likes: Array.isArray(p.likes) ? p.likes.map(cleanLogin).filter(Boolean).slice(0,1000) : [],
+    dislikes: Array.isArray(p.dislikes) ? p.dislikes.map(cleanLogin).filter(Boolean).slice(0,1000) : [],
+    comments
+  };
+}
+function getUserPosts(login){
+  const list = Array.isArray((db.users[login]||{}).profilePosts) ? db.users[login].profilePosts : [];
+  return list.map(p=>normalizeProfilePost(p, login)).filter(Boolean).slice(0,30);
+}
+function setUserPosts(login, list){
+  db.users[login] = Object.assign({}, db.users[login]||{}, { profilePosts: list.slice(0,30) });
+}
+function canSeePost(viewer, owner, post){
+  const v = post.visibility || 'all';
+  if (v === 'all') return true;
+  if (viewer === owner) return true;
+  if (v === 'friends') {
+    const ownerFriends = Array.isArray((db.users[owner]||{}).friends) ? (db.users[owner].friends) : [];
+    return ownerFriends.map(cleanLogin).includes(viewer);
+  }
+  return false;
+}
+function publicPost(post){ return post; }
+app.get('/profile/posts', auth, (req,res)=>{
+  const owner = cleanLogin(req.query.login || req.user.login);
+  const me = req.user.login;
+  const posts = getUserPosts(owner).filter(p=>canSeePost(me, owner, p));
+  res.json({ login: owner, posts });
+});
+app.post('/profile/posts', auth, (req,res)=>{
+  const me = req.user.login;
+  const post = normalizeProfilePost(req.body.post || req.body, me);
+  if(!post) return res.status(400).json({error:'bad_post'});
+  const list = getUserPosts(me);
+  const idx = list.findIndex(p=>p.id===post.id);
+  if(idx >= 0){
+    const prev = list[idx];
+    post.ts = prev.ts || post.ts;
+    post.likes = Array.from(new Set((prev.likes||[]).concat(post.likes||[])));
+    post.dislikes = Array.from(new Set((prev.dislikes||[]).concat(post.dislikes||[])));
+    const byId = {};
+    (prev.comments||[]).concat(post.comments||[]).forEach(c=>{ if(c&&c.id) byId[c.id]=c; });
+    post.comments = Object.keys(byId).map(k=>byId[k]).sort((a,b)=>(a.ts||0)-(b.ts||0)).slice(-200);
+    list[idx] = post;
+  } else {
+    list.unshift(post);
+  }
+  setUserPosts(me, list);
+  saveDb();
+  broadcast({ type:'profile_posts', login:me, posts:list });
+  res.json({ login:me, posts:list, post });
+});
+app.delete('/profile/posts/:id', auth, (req,res)=>{
+  const me = req.user.login;
+  const id = String(req.params.id||'');
+  const list = getUserPosts(me).filter(p=>p.id !== id);
+  setUserPosts(me, list);
+  saveDb();
+  broadcast({ type:'profile_posts', login:me, posts:list });
+  res.json({ login:me, posts:list });
+});
+app.post('/profile/posts/:id/reaction', auth, (req,res)=>{
+  const owner = cleanLogin(req.body.login || req.query.login || '');
+  const me = req.user.login;
+  const id = String(req.params.id||'');
+  const kind = req.body.kind === 'dislike' ? 'dislike' : 'like';
+  const list = getUserPosts(owner);
+  const post = list.find(p=>p.id===id);
+  if(!post) return res.status(404).json({error:'not_found'});
+  if(!canSeePost(me, owner, post)) return res.status(403).json({error:'forbidden'});
+  const likes = new Set(post.likes||[]);
+  const dislikes = new Set(post.dislikes||[]);
+  if(kind==='like'){ if(likes.has(me)) likes.delete(me); else { likes.add(me); dislikes.delete(me); } }
+  else { if(dislikes.has(me)) dislikes.delete(me); else { dislikes.add(me); likes.delete(me); } }
+  post.likes = Array.from(likes); post.dislikes = Array.from(dislikes);
+  setUserPosts(owner, list); saveDb();
+  broadcast({ type:'profile_posts', login:owner, posts:list });
+  res.json({ ok:true, post, posts:list });
+});
+app.post('/profile/posts/:id/comments', auth, (req,res)=>{
+  const owner = cleanLogin(req.body.login || req.query.login || '');
+  const me = req.user.login;
+  const id = String(req.params.id||'');
+  const list = getUserPosts(owner);
+  const post = list.find(p=>p.id===id);
+  if(!post) return res.status(404).json({error:'not_found'});
+  if(!canSeePost(me, owner, post)) return res.status(403).json({error:'forbidden'});
+  const c = normalizePostComment(Object.assign({}, req.body.comment||req.body, {
+    authorLogin: me,
+    authorName: req.user.display_name || me,
+    authorAvatar: req.user.profile_image_url || ''
+  }), me);
+  if(!c) return res.status(400).json({error:'bad_comment'});
+  post.comments = (post.comments||[]).concat(c).slice(-200);
+  setUserPosts(owner, list); saveDb();
+  broadcast({ type:'profile_posts', login:owner, posts:list });
+  res.json({ ok:true, post, comment:c, posts:list });
+});
+app.post('/profile/posts/:id/comments/:cid/reaction', auth, (req,res)=>{
+  const owner = cleanLogin(req.body.login || req.query.login || '');
+  const me = req.user.login;
+  const id = String(req.params.id||'');
+  const cid = String(req.params.cid||'');
+  const kind = req.body.kind === 'dislike' ? 'dislike' : 'like';
+  const list = getUserPosts(owner);
+  const post = list.find(p=>p.id===id);
+  if(!post) return res.status(404).json({error:'not_found'});
+  if(!canSeePost(me, owner, post)) return res.status(403).json({error:'forbidden'});
+  const c = (post.comments||[]).find(x=>x.id===cid);
+  if(!c) return res.status(404).json({error:'comment_not_found'});
+  const likes = new Set(c.likes||[]);
+  const dislikes = new Set(c.dislikes||[]);
+  if(kind==='like'){ if(likes.has(me)) likes.delete(me); else { likes.add(me); dislikes.delete(me); } }
+  else { if(dislikes.has(me)) dislikes.delete(me); else { dislikes.add(me); likes.delete(me); } }
+  c.likes = Array.from(likes); c.dislikes = Array.from(dislikes);
+  setUserPosts(owner, list); saveDb();
+  broadcast({ type:'profile_posts', login:owner, posts:list });
+  res.json({ ok:true, post, posts:list });
+});
+app.post('/profile/reports', auth, (req,res)=>{
+  const report = {
+    id: uid('rep'),
+    ts: now(),
+    from: req.user.login,
+    target: cleanLogin(req.body.target||''),
+    reason: String(req.body.reason||'').slice(0,120),
+    text: String(req.body.text||'').trim().slice(0,2000)
+  };
+  if(!report.target || !report.text) return res.status(400).json({error:'bad_report'});
+  db.reports = Array.isArray(db.reports) ? db.reports : [];
+  db.reports.unshift(report);
+  if(db.reports.length > 500) db.reports.length = 500;
+  saveDb();
+  res.json({ ok:true, report });
 });
 
 app.get('/users/search', auth, async (req,res)=>{
